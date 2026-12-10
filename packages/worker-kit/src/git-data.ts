@@ -109,20 +109,59 @@ export interface GitLink {
   sha: string;
 }
 
+interface TreeListing {
+  tree?: Array<{ path: string; type: string; sha: string }>;
+  truncated?: boolean;
+}
+
 /**
- * The paths among `paths` that the tree holds, read from one recursive
- * listing. A listing GitHub truncated (a very large repository) cannot
- * prove a path absent, so every path is kept and GitHub is the judge.
+ * The paths among `paths` that the tree holds. One recursive listing
+ * answers for an ordinary repository. GitHub truncates that listing for
+ * a very large one, and a truncated listing cannot prove a path absent,
+ * so then each path is resolved by walking its directories one level at
+ * a time (a single level is listed whole), every directory read once.
  */
 async function presentIn(api: GithubApi, ownerRepo: string, treeSha: string, paths: string[]): Promise<string[]> {
   if (paths.length === 0) return [];
-  const listing = (await githubApi(api, "GET", `/repos/${ownerRepo}/git/trees/${treeSha}?recursive=1`)) as {
-    tree?: Array<{ path: string }>;
-    truncated?: boolean;
+  const list = (sha: string, recursive: boolean) =>
+    githubApi(api, "GET", `/repos/${ownerRepo}/git/trees/${sha}${recursive ? "?recursive=1" : ""}`) as Promise<TreeListing>;
+  const whole = await list(treeSha, true);
+  if (!whole.truncated && Array.isArray(whole.tree)) {
+    const held = new Set(whole.tree.map(entry => entry.path));
+    return paths.filter(path => held.has(path));
+  }
+
+  // Directory path ("" is the root) to its entries by name; null when
+  // the directory does not exist, undefined when its own listing could
+  // not be read whole (then GitHub is left to judge the path).
+  const levels = new Map<string, Promise<Map<string, { type: string; sha: string }> | null | undefined>>();
+  const level = (dir: string): Promise<Map<string, { type: string; sha: string }> | null | undefined> => {
+    const known = levels.get(dir);
+    if (known) return known;
+    const reading = (async () => {
+      let sha = treeSha;
+      if (dir !== "") {
+        const cut = dir.lastIndexOf("/");
+        const parent = await level(cut === -1 ? "" : dir.slice(0, cut));
+        if (!parent) return parent;
+        const entry = parent.get(cut === -1 ? dir : dir.slice(cut + 1));
+        if (!entry || entry.type !== "tree") return null;
+        sha = entry.sha;
+      }
+      const listing = await list(sha, false);
+      if (listing.truncated || !Array.isArray(listing.tree)) return undefined;
+      return new Map(listing.tree.map(entry => [entry.path, { type: entry.type, sha: entry.sha }]));
+    })();
+    levels.set(dir, reading);
+    return reading;
   };
-  if (listing.truncated || !Array.isArray(listing.tree)) return paths;
-  const held = new Set(listing.tree.map(entry => entry.path));
-  return paths.filter(path => held.has(path));
+  const present: string[] = [];
+  for (const path of paths) {
+    const cut = path.lastIndexOf("/");
+    const entries = await level(cut === -1 ? "" : path.slice(0, cut));
+    if (entries === undefined || entries?.has(cut === -1 ? path : path.slice(cut + 1))) present.push(path);
+  }
+  return present;
 }
 
 export async function buildTree(

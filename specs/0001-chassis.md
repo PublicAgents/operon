@@ -273,7 +273,9 @@ steps go through the adapter contract (section 4.1). Entrypoint sequence:
    refusal of this request and would repeat. A repeated persist is
    harmless: the Gatekeeper names as deleted only the paths the base
    tree still holds (GitHub refuses a tree that deletes a missing
-   path), and when the tree it builds is already the branch head's it
+   path; one recursive listing answers, and where GitHub truncates it
+   for a very large repository the paths are resolved directory by
+   directory), and when the tree it builds is already the branch head's it
    commits nothing and answers the head. An answer counts only when its
    body arrived whole: a status line followed by a dropped connection
    is no answer.

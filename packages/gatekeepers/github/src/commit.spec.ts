@@ -215,13 +215,87 @@ describe("deletions name only what the base tree still holds", () => {
     expect(calls).not.toContain("POST /repos/org/state/git/commits");
   });
 
-  it("deletes what is there, and leaves the judgement to GitHub when the listing is truncated", async () => {
+  it("deletes what is there and drops what is not", async () => {
     const present = withTreeBodies({ tree: [{ path: "old.md" }], truncated: false });
     await commitToBranch(present.api, "org/state", { message: "m", files: [], deletions: ["old.md", "never-there.md"] });
     expect(present.trees[0].tree).toEqual([{ path: "old.md", mode: "100644", type: "blob", sha: null }]);
-    const truncated = withTreeBodies({ tree: [], truncated: true });
-    await commitToBranch(truncated.api, "org/state", { message: "m", files: [], deletions: ["old.md", "deep/x.md"] });
-    expect(truncated.trees[0].tree.map(entry => entry.path)).toEqual(["old.md", "deep/x.md"]);
+  });
+
+  it("walks the directories when the whole listing is truncated, reading each one once", async () => {
+    const calls: string[] = [];
+    const trees: Array<{ tree: Array<{ path: string }> }> = [];
+    const scripted = scriptedFetch(calls);
+    const levels: Record<string, unknown> = {
+      "base-tree?recursive=1": { tree: [{ path: "a.md", type: "blob", sha: "x" }], truncated: true },
+      "base-tree": {
+        tree: [
+          { path: "old.md", type: "blob", sha: "b1" },
+          { path: "baselines", type: "tree", sha: "t-baselines" },
+          { path: "notes", type: "blob", sha: "b2" }
+        ]
+      },
+      "t-baselines": { tree: [{ path: "deep", type: "tree", sha: "t-deep" }, { path: "one.txt", type: "blob", sha: "b3" }] },
+      "t-deep": { tree: [{ path: "two.txt", type: "blob", sha: "b4" }] }
+    };
+    const api: GithubApi = {
+      token: "t",
+      userAgent: "test",
+      fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        const listed = /\/git\/trees\/(.+)$/.exec(url)?.[1];
+        if (listed && (init?.method ?? "GET") === "GET") {
+          calls.push(`LIST ${listed}`);
+          return new Response(JSON.stringify(levels[listed] ?? { message: "Not Found" }), { status: listed in levels ? 200 : 404 });
+        }
+        if (url.endsWith("/git/trees")) {
+          trees.push(JSON.parse(String(init?.body)));
+          return new Response(JSON.stringify({ sha: "new-tree" }), { status: 200 });
+        }
+        return scripted(input, init);
+      }) as typeof fetch
+    };
+    await commitToBranch(api, "org/state", {
+      message: "m",
+      files: [],
+      deletions: [
+        "old.md",
+        "already-gone.md",
+        "baselines/one.txt",
+        "baselines/gone.txt",
+        "baselines/deep/two.txt",
+        "baselines/deep/gone.txt",
+        "no-such-dir/x.md",
+        "notes/under-a-file.md"
+      ]
+    });
+    expect(trees[0].tree.map(entry => entry.path)).toEqual(["old.md", "baselines/one.txt", "baselines/deep/two.txt"]);
+    expect(calls.filter(call => call.startsWith("LIST "))).toEqual([
+      "LIST base-tree?recursive=1",
+      "LIST base-tree",
+      "LIST t-baselines",
+      "LIST t-deep"
+    ]);
+  });
+
+  it("leaves the judgement to GitHub only for a directory whose own listing is truncated", async () => {
+    const calls: string[] = [];
+    const trees: Array<{ tree: Array<{ path: string }> }> = [];
+    const scripted = scriptedFetch(calls);
+    const api: GithubApi = {
+      token: "t",
+      userAgent: "test",
+      fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        if (/\/git\/trees\/base-tree/.test(url)) return new Response(JSON.stringify({ tree: [], truncated: true }), { status: 200 });
+        if (url.endsWith("/git/trees")) {
+          trees.push(JSON.parse(String(init?.body)));
+          return new Response(JSON.stringify({ sha: "new-tree" }), { status: 200 });
+        }
+        return scripted(input, init);
+      }) as typeof fetch
+    };
+    await commitToBranch(api, "org/state", { message: "m", files: [], deletions: ["old.md"] });
+    expect(trees[0].tree.map(entry => entry.path)).toEqual(["old.md"]);
   });
 
   it("reads no listing when nothing is deleted", async () => {
