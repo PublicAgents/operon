@@ -23,7 +23,8 @@ const REPO = "org/registry";
  * A scripted GitHub: a mutable pull request state, canned reviews and
  * checks, and a log of every mutation the door made. `fail` makes one
  * call throw as if the wire dropped (a lost response) or as GitHub
- * refusing (a 4xx).
+ * refusing (a 4xx); "down" keeps the wire dropped for every attempt,
+ * which is what unreachable means now that reads are retried.
  */
 function github(over: Partial<GithubState> = {}) {
   const state: GithubState = {
@@ -50,6 +51,7 @@ function github(over: Partial<GithubState> = {}) {
     const key = `${method} ${path.split("?")[0]}`;
     state.calls.push(key);
     const failure = state.fail[key];
+    if (failure === "down") throw new TypeError("fetch failed: socket hang up");
     if (failure === "lost") {
       delete state.fail[key];
       throw new TypeError("fetch failed: socket hang up");
@@ -127,7 +129,7 @@ interface GithubState {
   comments: Array<{ body: string; html_url: string }>;
   mergeCommitSha: string | null;
   calls: string[];
-  fail: Record<string, "lost" | number>;
+  fail: Record<string, "lost" | "down" | number>;
   reviewPayload?: Record<string, unknown>;
   mergePayload?: { sha: string; merge_method: string };
 }
@@ -161,7 +163,7 @@ function harness(over: Partial<GithubState> = {}) {
   const notes: Array<{ text: string; actions?: OperatorAction[] }> = [];
   let clock = Date.parse("2026-09-05T10:00:00Z");
   const deps: AdjudicationDeps = {
-    api: { token: "pat", userAgent: "test", fetch: gh.fetch },
+    api: { token: "pat", userAgent: "test", fetch: gh.fetch, sleep: async () => undefined },
     holds,
     ledger: { append: async (kind, data) => void ledger.push({ kind, data }) },
     notify: async (text, actions) => void notes.push({ text, ...(actions ? { actions } : {}) }),
@@ -327,9 +329,18 @@ describe("mergeDoor (spec 0012 §6)", () => {
     h.gh.state.fail[`PUT /repos/${REPO}/pulls/7/merge`] = "lost";
     await mergeDoor(h.deps, h.mergeInput);
     h.advance(UNKNOWN_GRACE_MS + 1000);
-    h.gh.state.fail[`GET /repos/${REPO}/pulls/7`] = "lost";
+    h.gh.state.fail[`GET /repos/${REPO}/pulls/7`] = "down";
     expect(await mergeDoor(h.deps, h.mergeInput)).toMatchObject({ status: 503, body: { error: "outcome_unknown" } });
     expect(await h.holds.openMergeIntent(REPO, 7)).toMatchObject({ state: "unknown" });
+  });
+
+  it("rides out one dropped read during reconciliation instead of staying unknown", async () => {
+    const h = harness();
+    h.gh.state.fail[`PUT /repos/${REPO}/pulls/7/merge`] = "lost";
+    await mergeDoor(h.deps, h.mergeInput);
+    h.advance(UNKNOWN_GRACE_MS + 1000);
+    h.gh.state.fail[`GET /repos/${REPO}/pulls/7`] = "lost";
+    expect((await mergeDoor(h.deps, h.mergeInput)).body).toMatchObject({ status: "merged" });
   });
 
   it("a pending intent still in flight answers in progress; a stale one is reconciled", async () => {

@@ -250,6 +250,35 @@ steps go through the adapter contract (section 4.1). Entrypoint sequence:
    /commit endpoint, which commits them to the state repo via the Git Data
    API. No push token and no credentialed git run in the container. A
    failed persist is a failed wake and alerts the operator.
+
+   What is persisted is what the index holds, byte for byte. Each
+   changed file is read from the index as bytes, travels base64, and
+   becomes a blob created with `encoding: base64`; nothing on the path
+   decodes it to text, so a file in any encoding, a binary included,
+   lands as written (the scanners in step 5 read a UTF-8 rendering of
+   the same bytes and never feed the commit). The change set is taken
+   with rename detection off: a rename is an addition and a deletion,
+   and the commit is an overlay on the previous tree, so every path that
+   left the tree must be named as deleted or it stays.
+
+   The persist survives a bad minute upstream. Inside the Gatekeeper
+   every Git Data call that can be repeated without a second effect (a
+   read; a blob, tree or commit, which are addressed by content; the
+   ref update, which names its target) is retried twice on a transient
+   failure: a 5xx, a 429, GitHub's own "request timed out" 422, or no
+   answer. Calls that create something new each time (comments, issues,
+   pull requests) are never retried. The entrypoint in turn retries the
+   whole persist twice (after 5 and 20 seconds) when the Gatekeeper
+   answers 5xx or not at all, and fails at once on a 4xx, which is a
+   refusal of this request and would repeat. A repeated persist is
+   harmless: the Gatekeeper names as deleted only the paths the base
+   tree still holds (GitHub refuses a tree that deletes a missing
+   path; one recursive listing answers, and where GitHub truncates it
+   for a very large repository the paths are resolved directory by
+   directory), and when the tree it builds is already the branch head's it
+   commits nothing and answers the head. An answer counts only when its
+   body arrived whole: a status line followed by a dropped connection
+   is no answer.
 7. Send the end-of-wake summary through the Telegram Gatekeeper.
 8. Exit. The container is disposable; nothing persists locally.
 
@@ -282,7 +311,14 @@ raw credentials outward.
   file DATA (swept like a publish) to the PR Gatekeeper; the Gatekeeper
   (holding the machine credential) creates blobs, a tree, a commit, and a
   branch on the machine user's fork through the Git Data API, then opens
-  the PR upstream. The machine user is read-only on private targets and
+  the PR upstream. A path the doors carry is a relative path of real
+  names: letters, digits and `. _ - @ + ( ) [ ]` and a space, so the
+  dynamic-route files of site frameworks (`[id].astro`,
+  `[...slug].tsx`, `(group)/@slot/page.tsx`, `+page.svelte`) are
+  writable; no segment is empty, `.` or `..` or padded with spaces, and
+  anything else (control characters, a backslash, quoting or glob
+  punctuation) is refused as `invalid_file`. Files are bytes here too:
+  base64 in, a base64 blob out. The machine user is read-only on private targets and
   owns only its forks, so upstream write access is structurally zero and
   the operator's review is the merge gate. Targets are allowlisted in both
   the porch and the Gatekeeper (which trusts no caller), and the PR itself

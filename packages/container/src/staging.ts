@@ -1,4 +1,4 @@
-import { runCapture } from "./exec.js";
+import { runCapture, runCaptureBytes } from "./exec.js";
 import type { ChangedFile } from "./presleep.js";
 
 /**
@@ -7,7 +7,15 @@ import type { ChangedFile } from "./presleep.js";
  * NUL-separated path list (correct for renames and special characters),
  * reading each blob in full from the INDEX (`git show :<path>`), not the
  * working tree, so symlinks are scanned as their target-string blob and
- * nothing is a truncated proxy.
+ * nothing is a truncated proxy. Each blob is kept as its exact BYTES for
+ * the commit beside a UTF-8 reading for the scanners: what is persisted
+ * is what the index holds, whatever its encoding.
+ *
+ * Rename detection is off (`--no-renames`). With it on, a file deleted
+ * in the same wake that adds a similar one is reported as that file's
+ * rename, not as a deletion, the old path never reaches `deleted`, and
+ * the Gatekeeper's overlay commit keeps it: an archive that folds six
+ * baselines into one brought some of the six back every wake.
  *
  * Runs as the MIND uid, unprivileged and unauthenticated: a mind-planted
  * clean filter or hook triggered by `git add`/`git show` executes as the
@@ -52,20 +60,25 @@ export async function stageAndCollect(
 
   await git(["add", "-A"]);
   const base = options.baseSha ?? "HEAD";
-  const staged = splitZ(await git(["diff", "--cached", "--name-only", "-z", base]));
+  const staged = splitZ(await git(["diff", "--cached", "--no-renames", "--name-only", "-z", base]));
   const deleted = new Set(
-    splitZ(await git(["diff", "--cached", "--name-only", "--diff-filter=D", "-z", base]))
+    splitZ(await git(["diff", "--cached", "--no-renames", "--name-only", "--diff-filter=D", "-z", base]))
   );
 
   const changed: ChangedFile[] = [];
   for (const path of staged) {
     if (deleted.has(path)) continue;
     try {
-      const content = await git(["show", `:${path}`]);
-      changed.push({
-        path,
-        content: Buffer.byteLength(content, "utf8") > MAX_SCANNED_FILE_BYTES ? null : content
-      });
+      const bytes = (
+        await runCaptureBytes("git", ["show", `:${path}`], {
+          cwd: dir,
+          env: options.env,
+          uid: options.uid,
+          gid: options.gid
+        })
+      ).stdout;
+      if (bytes.byteLength > MAX_SCANNED_FILE_BYTES) changed.push({ path, content: null });
+      else changed.push({ path, content: bytes.toString("utf8"), bytes });
     } catch {
       changed.push({ path, content: null });
     }

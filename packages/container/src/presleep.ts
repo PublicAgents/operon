@@ -16,6 +16,13 @@ export interface ChangedFile {
    * the push: a file we cannot scan is a file we must not publish.
    */
   content: string | null;
+  /**
+   * The file's exact bytes, when it was read from the index. The persist
+   * commits THESE, never `content` re-encoded: `content` is a UTF-8
+   * reading for the scanners, lossy for a binary file or a text file in
+   * another encoding, and a commit made from it would rewrite the file.
+   */
+  bytes?: Buffer;
 }
 
 export interface PresleepFailure {

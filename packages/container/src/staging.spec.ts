@@ -75,9 +75,57 @@ describe("stageAndCollect (real git)", () => {
       await git("mv", "base.md", "spaced name (v2).md");
       await writeFile(join(dir, "JOURNAL.md"), "## Wake 1\n");
 
-      const { changed } = await stageAndCollect(dir);
+      const { changed, deleted } = await stageAndCollect(dir);
       const renamed = changed.find(f => f.path === "spaced name (v2).md");
       expect(renamed?.content).toBe("base\n");
+      // A rename is an addition AND a deletion: the commit is an overlay
+      // on the old tree, so a path that is not named as deleted stays.
+      expect(deleted).toEqual(["base.md"]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("reports a deleted file as deleted even when a similar new file looks like its rename", async () => {
+    const dir = await initRepo();
+    try {
+      const git = (...args: string[]) => runCapture("git", args, { cwd: dir });
+      const lines = Array.from({ length: 80 }, (_, i) => `surface ${i} 200 12345`).join("\n");
+      await writeFile(join(dir, "surfaces-1606Z.txt"), `${lines}\n`);
+      await writeFile(join(dir, "surfaces-2208Z.txt"), `${lines}\nextra\n`);
+      await git("add", "-A");
+      await git("commit", "-q", "-m", "two baselines");
+
+      // The wake folds both baselines into one archive and removes them,
+      // exactly what brought a baseline back from the dead every wake.
+      await writeFile(join(dir, "ARCHIVE-surfaces.txt"), `${lines}\nextra\n`);
+      await rm(join(dir, "surfaces-1606Z.txt"));
+      await rm(join(dir, "surfaces-2208Z.txt"));
+
+      const { changed, deleted } = await stageAndCollect(dir);
+      expect(changed.map(f => f.path)).toEqual(["ARCHIVE-surfaces.txt"]);
+      expect(deleted.sort()).toEqual(["surfaces-1606Z.txt", "surfaces-2208Z.txt"]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("carries each file's exact bytes: multi-byte text across 16 KiB boundaries and binary", async () => {
+    const dir = await initRepo();
+    try {
+      const text = Buffer.alloc(150_000, 0x61);
+      for (let at = 16384; at < text.length; at += 16384) Buffer.from("\u2026").copy(text, at - 1);
+      const binary = Buffer.from(Array.from({ length: 40_000 }, (_, i) => (i * 13 + 5) % 256));
+      await writeFile(join(dir, "transcript.md"), text);
+      await writeFile(join(dir, "bodies.jsonl.gz"), binary);
+
+      const { changed } = await stageAndCollect(dir);
+      const byPath = new Map(changed.map(f => [f.path, f]));
+      expect(byPath.get("transcript.md")?.bytes?.equals(text)).toBe(true);
+      expect(byPath.get("transcript.md")?.content).not.toContain("\uFFFD");
+      expect(byPath.get("bodies.jsonl.gz")?.bytes?.equals(binary)).toBe(true);
+      // The scanners still get a (lossy) text reading of a binary file.
+      expect(typeof byPath.get("bodies.jsonl.gz")?.content).toBe("string");
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

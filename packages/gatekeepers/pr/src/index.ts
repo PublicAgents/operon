@@ -12,6 +12,7 @@ import {
   type Identities
 } from "./adjudication.js";
 import { PrHolds } from "./holds-do.js";
+import { isSafeRepoPath } from "./paths.js";
 import {
   drainingBodies,
   errorResponse,
@@ -21,6 +22,7 @@ import {
   Ledger,
   notifyOperator,
   GitDataError,
+  isBase64,
   OpsEntrypoint,
   type OperatorAction,
   type TelegramGatewayBinding
@@ -324,7 +326,6 @@ function identify(env: Env, agentId: unknown): { token: string; shared: boolean 
 }
 
 const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
-const SAFE_PATH = /^[A-Za-z0-9._/-]+$/;
 
 async function handlePr(request: Request, env: Env): Promise<Response> {
   const denied = requireBearer(request, env.PR_SERVICE_TOKEN);
@@ -352,10 +353,7 @@ async function handlePr(request: Request, env: Env): Promise<Response> {
   if (!Array.isArray(links)) return errorResponse(400, "invalid_submodules");
   for (const link of links) {
     if (
-      typeof link?.path !== "string" ||
-      !SAFE_PATH.test(link.path) ||
-      link.path.includes("..") ||
-      link.path.startsWith("/") ||
+      !isSafeRepoPath(link?.path) ||
       typeof link?.sha !== "string" ||
       !/^[0-9a-f]{40}$/.test(link.sha)
     ) {
@@ -398,11 +396,9 @@ async function handlePr(request: Request, env: Env): Promise<Response> {
   }
   for (const file of files) {
     if (
-      typeof file?.path !== "string" ||
-      !SAFE_PATH.test(file.path) ||
-      file.path.includes("..") ||
-      file.path.startsWith("/") ||
-      typeof file.contentBase64 !== "string"
+      !isSafeRepoPath(file?.path) ||
+      typeof file.contentBase64 !== "string" ||
+      !isBase64(file.contentBase64)
     ) {
       await ledger(env).append("pr_failed", { reason: "invalid_file", repo, path: file?.path });
       return errorResponse(400, "invalid_file", String(file?.path));
@@ -669,11 +665,9 @@ async function handlePush(request: Request, env: Env): Promise<Response> {
   if (!Array.isArray(files) || files.length === 0) return errorResponse(400, "no_files");
   for (const file of files) {
     if (
-      typeof file?.path !== "string" ||
-      !SAFE_PATH.test(file.path) ||
-      file.path.includes("..") ||
-      file.path.startsWith("/") ||
-      typeof file.contentBase64 !== "string"
+      !isSafeRepoPath(file?.path) ||
+      typeof file.contentBase64 !== "string" ||
+      !isBase64(file.contentBase64)
     ) {
       return errorResponse(400, "invalid_file", String(file?.path));
     }
@@ -730,12 +724,7 @@ async function handleUpstreamFile(request: Request, env: Env): Promise<Response>
       `granted to ${agentId}: ${grantedForFile.join(", ") || "nothing"}`
     );
   }
-  if (
-    typeof path !== "string" ||
-    !SAFE_PATH.test(path) ||
-    path.includes("..") ||
-    path.startsWith("/")
-  ) {
+  if (!isSafeRepoPath(path)) {
     return errorResponse(400, "invalid_path");
   }
   const pat = identify(env, agentId);

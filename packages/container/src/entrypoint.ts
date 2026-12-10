@@ -10,6 +10,7 @@ import { CommandError, headAndTail, runCapture, runStreaming } from "./exec.js";
 import { runGitleaksOnFiles } from "./gitleaks.js";
 import { sanitizeInboxFiles, sanitizeTranscript, type InboundMessage } from "./inbox.js";
 import { excludeChassisWritten, verifyPresleep, type PresleepFailure } from "./presleep.js";
+import { persistBody, persistWithRetry } from "./persist.js";
 import { stageAndCollect, type StagedChanges } from "./staging.js";
 import { TranscriptShipper } from "./transcript.js";
 import { Porch } from "./porch.js";
@@ -951,6 +952,14 @@ async function recordUsage(config: WakeConfig, harness: string, usage: WakeUsage
  * Persist the wake's changes by handing the file DATA to the github
  * Gatekeeper, which commits them to the state repo via the Git Data API.
  * No push token and no credentialed git run in this container.
+ *
+ * The files travel as their exact bytes (base64), never as re-encoded
+ * text. A refusal that names an upstream fault (the Gatekeeper's 5xx,
+ * which is how a GitHub 500 or timeout arrives, or no answer at all) is
+ * retried: the container is the only copy of the wake's work, and one
+ * bad minute at GitHub used to cost the whole wake. A retry is safe
+ * because the Gatekeeper's commit is a no-op when the tree already
+ * matches the branch head.
  */
 async function persistState(
   config: WakeConfig,
@@ -959,26 +968,22 @@ async function persistState(
   if (!config.persistUrl || !config.persistToken) {
     throw new Error("persist_not_wired: OPERON_PERSIST_URL/TOKEN missing");
   }
-  const files = changes.changed
-    .filter((file): file is { path: string; content: string } => typeof file.content === "string")
-    .map(file => ({ path: file.path, contentBase64: Buffer.from(file.content, "utf8").toString("base64") }));
-  if (files.length === 0 && changes.deleted.length === 0) {
+  const body = persistBody(config.agentId, config.wakeId, changes);
+  if (!body) {
     log("nothing to persist");
     return;
   }
-  const response = await fetch(config.persistUrl, {
-    method: "POST",
-    headers: { "content-type": "application/json", authorization: `Bearer ${config.persistToken}` },
-    body: JSON.stringify({
-      agentId: config.agentId,
-      message: `wake ${config.wakeId}`,
-      files,
-      deletions: changes.deleted
-    })
-  });
-  if (!response.ok) {
-    throw new Error(`persist_failed: ${response.status} ${(await response.text()).slice(0, 300)}`);
-  }
+  const url = config.persistUrl;
+  const token = config.persistToken;
+  await persistWithRetry(
+    () =>
+      fetch(url, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+        body
+      }),
+    { log }
+  );
   log("state persisted through the github Gatekeeper");
 }
 

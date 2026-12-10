@@ -9,6 +9,7 @@ import {
   commitToBranch,
   githubApi,
   GitDataError,
+  isBase64,
   type GitFile, OpsEntrypoint } from "@operon/worker-kit";
 import { signAppJwt } from "./app-jwt.js";
 import { branchDecision } from "./branch-policy.js";
@@ -194,7 +195,8 @@ async function commitState(request: Request, env: Env): Promise<Response> {
       typeof file?.path !== "string" ||
       file.path.includes("..") ||
       file.path.startsWith("/") ||
-      typeof file.contentBase64 !== "string"
+      typeof file.contentBase64 !== "string" ||
+      !isBase64(file.contentBase64)
     ) {
       await ledger(env).append("commit_failed", { reason: "invalid_file", agentId: agent.id, path: file?.path });
       return errorResponse(400, "invalid_file", String(file?.path));
@@ -275,7 +277,8 @@ async function commitBranch(request: Request, env: Env): Promise<Response> {
       typeof file?.path !== "string" ||
       file.path.includes("..") ||
       file.path.startsWith("/") ||
-      typeof file.contentBase64 !== "string"
+      typeof file.contentBase64 !== "string" ||
+      !isBase64(file.contentBase64)
     ) {
       await ledger(env).append("branch_failed", { reason: "invalid_file", agentId: agent.id, path: file?.path });
       return errorResponse(400, "invalid_file", String(file?.path));
