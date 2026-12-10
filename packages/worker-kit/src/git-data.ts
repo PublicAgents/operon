@@ -70,7 +70,7 @@ export async function githubApi(
   const sleep = api.sleep ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)));
   const mayRetry = method === "GET" || options.idempotent === true;
   for (let attempt = 0; ; attempt += 1) {
-    let status = 0;
+    let status: number;
     let text: string;
     try {
       const response = await doFetch(`https://api.github.com${path}`, {
@@ -84,10 +84,14 @@ export async function githubApi(
         },
         ...(body ? { body: JSON.stringify(body) } : {})
       });
+      // The status counts only once the whole answer is in hand: headers
+      // that arrive before the body is lost are still no answer.
+      const answer = await response.text();
+      if (response.ok) return answer.length ? JSON.parse(answer) : {};
       status = response.status;
-      text = await response.text();
-      if (response.ok) return text.length ? JSON.parse(text) : {};
+      text = answer;
     } catch (error) {
+      status = 0;
       text = `no answer: ${String(error instanceof Error ? error.message : error)}`;
     }
     const delay = GITHUB_RETRY_DELAYS_MS[attempt];
@@ -103,6 +107,22 @@ export async function githubApi(
 export interface GitLink {
   path: string;
   sha: string;
+}
+
+/**
+ * The paths among `paths` that the tree holds, read from one recursive
+ * listing. A listing GitHub truncated (a very large repository) cannot
+ * prove a path absent, so every path is kept and GitHub is the judge.
+ */
+async function presentIn(api: GithubApi, ownerRepo: string, treeSha: string, paths: string[]): Promise<string[]> {
+  if (paths.length === 0) return [];
+  const listing = (await githubApi(api, "GET", `/repos/${ownerRepo}/git/trees/${treeSha}?recursive=1`)) as {
+    tree?: Array<{ path: string }>;
+    truncated?: boolean;
+  };
+  if (listing.truncated || !Array.isArray(listing.tree)) return paths;
+  const held = new Set(listing.tree.map(entry => entry.path));
+  return paths.filter(path => held.has(path));
 }
 
 export async function buildTree(
@@ -133,7 +153,10 @@ export async function buildTree(
     tree.push({ path: link.path, mode: "160000", type: "commit", sha: link.sha });
   }
   // A tree entry with sha:null deletes that path relative to base_tree.
-  for (const path of deletions) {
+  // GitHub refuses the whole tree when such a path is not in the base, so
+  // only paths the base still holds are named: a persist repeated after
+  // its first answer was lost finds its deletions already made.
+  for (const path of await presentIn(api, ownerRepo, baseTreeSha, deletions)) {
     tree.push({ path, mode: "100644", type: "blob", sha: null });
   }
   const created = (await githubApi(

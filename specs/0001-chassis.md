@@ -271,8 +271,12 @@ steps go through the adapter contract (section 4.1). Entrypoint sequence:
    whole persist twice (after 5 and 20 seconds) when the Gatekeeper
    answers 5xx or not at all, and fails at once on a 4xx, which is a
    refusal of this request and would repeat. A repeated persist is
-   harmless: when the tree it builds is already the branch head's, the
-   Gatekeeper commits nothing and answers the head.
+   harmless: the Gatekeeper names as deleted only the paths the base
+   tree still holds (GitHub refuses a tree that deletes a missing
+   path), and when the tree it builds is already the branch head's it
+   commits nothing and answers the head. An answer counts only when its
+   body arrived whole: a status line followed by a dropped connection
+   is no answer.
 7. Send the end-of-wake summary through the Telegram Gatekeeper.
 8. Exit. The container is disposable; nothing persists locally.
 

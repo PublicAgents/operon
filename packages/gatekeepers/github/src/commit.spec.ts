@@ -17,6 +17,9 @@ function scriptedFetch(calls: string[]): typeof fetch {
     if (key === "GET /repos/org/state") return respond({ default_branch: "main" });
     if (key === "GET /repos/org/state/git/ref/heads/main") return respond({ object: { sha: "head" } });
     if (key === "GET /repos/org/state/git/commits/head") return respond({ tree: { sha: "base-tree" } });
+    if (key === "GET /repos/org/state/git/trees/base-tree?recursive=1") {
+      return respond({ tree: [{ path: "old.md" }, { path: "JOURNAL.md" }], truncated: false });
+    }
     if (key === "POST /repos/org/state/git/blobs") return respond({ sha: "blob" });
     if (key === "POST /repos/org/state/git/trees") return respond({ sha: "new-tree" });
     if (key === "POST /repos/org/state/git/commits") return respond({ sha: "new-commit" });
@@ -175,5 +178,83 @@ describe("githubApi retries what a retry can fix, and only where it is safe", ()
     });
     expect(result).toEqual({ commitSha: "new-commit", branch: "main" });
     expect(blobTries).toBe(2);
+  });
+});
+
+describe("deletions name only what the base tree still holds", () => {
+  const withTreeBodies = (listing: unknown, treeSha = "new-tree") => {
+    const calls: string[] = [];
+    const trees: Array<{ tree: Array<{ path: string; sha: string | null }> }> = [];
+    const scripted = scriptedFetch(calls);
+    const api: GithubApi = {
+      token: "t",
+      userAgent: "test",
+      fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/git/trees/base-tree?recursive=1")) return new Response(JSON.stringify(listing), { status: 200 });
+        if (url.endsWith("/git/trees") && init?.method === "POST") {
+          trees.push(JSON.parse(String(init.body)));
+          return new Response(JSON.stringify({ sha: treeSha }), { status: 200 });
+        }
+        return scripted(input, init);
+      }) as typeof fetch
+    };
+    return { api, trees, calls };
+  };
+
+  it("a persist repeated after its answer was lost is a no-op even when it deleted files", async () => {
+    // The first attempt landed: the head already lacks gone.md and holds the journal.
+    const { api, trees, calls } = withTreeBodies({ tree: [{ path: "JOURNAL.md" }], truncated: false }, "base-tree");
+    const result = await commitToBranch(api, "org/state", {
+      message: "wake abc",
+      files: [{ path: "JOURNAL.md", contentBase64: btoa("## Wake 1") }],
+      deletions: ["gone.md"]
+    });
+    expect(trees[0].tree.map(entry => entry.path)).toEqual(["JOURNAL.md"]);
+    expect(result).toEqual({ commitSha: "head", branch: "main", noop: true });
+    expect(calls).not.toContain("POST /repos/org/state/git/commits");
+  });
+
+  it("deletes what is there, and leaves the judgement to GitHub when the listing is truncated", async () => {
+    const present = withTreeBodies({ tree: [{ path: "old.md" }], truncated: false });
+    await commitToBranch(present.api, "org/state", { message: "m", files: [], deletions: ["old.md", "never-there.md"] });
+    expect(present.trees[0].tree).toEqual([{ path: "old.md", mode: "100644", type: "blob", sha: null }]);
+    const truncated = withTreeBodies({ tree: [], truncated: true });
+    await commitToBranch(truncated.api, "org/state", { message: "m", files: [], deletions: ["old.md", "deep/x.md"] });
+    expect(truncated.trees[0].tree.map(entry => entry.path)).toEqual(["old.md", "deep/x.md"]);
+  });
+
+  it("reads no listing when nothing is deleted", async () => {
+    const { api, calls } = withTreeBodies({ tree: [], truncated: false });
+    await commitToBranch(api, "org/state", { message: "m", files: [{ path: "a.md", contentBase64: btoa("a") }] });
+    expect(calls.some(call => call.includes("recursive=1"))).toBe(false);
+  });
+});
+
+describe("an answer whose body never arrives is no answer", () => {
+  const cutBody = () =>
+    new Response(
+      new ReadableStream({
+        start(controller) {
+          controller.error(new Error("connection reset mid-body"));
+        }
+      }),
+      { status: 200 }
+    );
+
+  it("retries an idempotent call whose 200 lost its body, and still refuses to repeat an unmarked write", async () => {
+    let calls = 0;
+    const api: GithubApi = {
+      token: "t",
+      userAgent: "test",
+      sleep: async () => undefined,
+      fetch: (async () => ((calls += 1) === 1 ? cutBody() : new Response(JSON.stringify({ sha: "ok" }), { status: 200 }))) as typeof fetch
+    };
+    expect(await githubApi(api, "POST", "/repos/o/r/git/blobs", {}, { idempotent: true })).toEqual({ sha: "ok" });
+    expect(calls).toBe(2);
+    let writes = 0;
+    const once: GithubApi = { token: "t", userAgent: "test", fetch: (async () => ((writes += 1), cutBody())) as typeof fetch };
+    await expect(githubApi(once, "POST", "/repos/o/r/issues/1/comments", { body: "hi" })).rejects.toThrowError(/github_api_error \(0\).*no answer/);
+    expect(writes).toBe(1);
   });
 });
