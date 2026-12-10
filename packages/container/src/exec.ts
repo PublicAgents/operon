@@ -41,11 +41,19 @@ export interface RunOptions {
   gid?: number;
 }
 
-export function runCapture(
+/**
+ * Run a command and capture its output as BYTES. Pipe chunks arrive at
+ * arbitrary byte offsets, so the chunks are concatenated first and
+ * decoded once by whoever wants text: decoding chunk by chunk replaces
+ * any multi-byte character that straddles a chunk boundary with U+FFFD
+ * and destroys binary output outright (state files were committed that
+ * way, corrupted at every 16 KiB boundary, until 2026-12).
+ */
+export function runCaptureBytes(
   command: string,
   args: string[],
   options: RunOptions = {}
-): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+): Promise<{ stdout: Buffer; stderr: string; exitCode: number }> {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, {
       cwd: options.cwd,
@@ -55,17 +63,29 @@ export function runCapture(
       uid: options.uid,
       gid: options.gid
     });
-    let stdout = "";
-    let stderr = "";
-    child.stdout.on("data", chunk => (stdout += chunk));
-    child.stderr.on("data", chunk => (stderr += chunk));
+    const out: Buffer[] = [];
+    const err: Buffer[] = [];
+    child.stdout.on("data", (chunk: Buffer) => out.push(chunk));
+    child.stderr.on("data", (chunk: Buffer) => err.push(chunk));
     child.on("error", reject);
     child.on("close", code => {
+      const stdout = Buffer.concat(out);
+      const stderr = Buffer.concat(err).toString("utf8");
       if (code === 0 || (code !== null && options.allowedExitCodes?.includes(code))) {
         resolve({ stdout, stderr, exitCode: code });
-      } else reject(new CommandError(command, code, stderr, stdout));
+      } else reject(new CommandError(command, code, stderr, stdout.toString("utf8")));
     });
   });
+}
+
+/** runCaptureBytes with stdout decoded as UTF-8, once, after the last chunk. */
+export async function runCapture(
+  command: string,
+  args: string[],
+  options: RunOptions = {}
+): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+  const result = await runCaptureBytes(command, args, options);
+  return { ...result, stdout: result.stdout.toString("utf8") };
 }
 
 export interface StreamOptions extends RunOptions {

@@ -8,7 +8,7 @@
 
 export interface GitFile {
   path: string;
-  /** UTF-8 content, base64-encoded. */
+  /** The file's exact bytes, base64-encoded. Any encoding, binary included. */
   contentBase64: string;
 }
 
@@ -16,6 +16,13 @@ export interface GithubApi {
   token: string;
   fetch?: typeof fetch;
   userAgent: string;
+  /** Test seam for the retry waits; default: a real timer. */
+  sleep?: (ms: number) => Promise<void>;
+}
+
+/** Standard base64 with padding: what a blob's content must be. */
+export function isBase64(value: string): boolean {
+  return value.length % 4 === 0 && /^[A-Za-z0-9+/]*={0,2}$/.test(value);
 }
 
 export class GitDataError extends Error {
@@ -28,34 +35,67 @@ export class GitDataError extends Error {
   }
 }
 
+/** Waits before the second and third attempt of a retried call. */
+export const GITHUB_RETRY_DELAYS_MS = [500, 2_000];
+
+/**
+ * A failure another attempt can fix: GitHub's 5xx, a rate-limit 429, the
+ * 422 it answers when its own backend timed out building a large tree
+ * ("Sorry, your request timed out"), or no answer at all (status 0).
+ */
+export function isTransientGithubFailure(status: number, body: string): boolean {
+  if (status === 0 || status >= 500 || status === 429) return true;
+  return status === 422 && /request timed out/i.test(body);
+}
+
+export interface GithubCallOptions {
+  /**
+   * The call may be repeated without a second effect: a blob, tree or
+   * commit is addressed by its content, a ref update names its target.
+   * Only such calls (and every GET) are retried on a transient failure.
+   * A comment, an issue or a pull request must never set this: a retry
+   * after a lost answer would create it twice.
+   */
+  idempotent?: boolean;
+}
+
 export async function githubApi(
   api: GithubApi,
   method: string,
   path: string,
-  body?: unknown
+  body?: unknown,
+  options: GithubCallOptions = {}
 ): Promise<unknown> {
   const doFetch = api.fetch ?? fetch;
-  const response = await doFetch(`https://api.github.com${path}`, {
-    method,
-    headers: {
-      authorization: `Bearer ${api.token}`,
-      accept: "application/vnd.github+json",
-      "user-agent": api.userAgent,
-      "x-github-api-version": "2022-11-28",
-      ...(body ? { "content-type": "application/json" } : {})
-    },
-    ...(body ? { body: JSON.stringify(body) } : {})
-  });
-  const text = await response.text();
-  if (!response.ok) throw new GitDataError(response.status, `${method} ${path}: ${text.slice(0, 300)}`);
-  return text.length ? JSON.parse(text) : {};
-}
-
-export function decodeUtf8(base64: string): string {
-  const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-  return new TextDecoder().decode(bytes);
+  const sleep = api.sleep ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)));
+  const mayRetry = method === "GET" || options.idempotent === true;
+  for (let attempt = 0; ; attempt += 1) {
+    let status = 0;
+    let text: string;
+    try {
+      const response = await doFetch(`https://api.github.com${path}`, {
+        method,
+        headers: {
+          authorization: `Bearer ${api.token}`,
+          accept: "application/vnd.github+json",
+          "user-agent": api.userAgent,
+          "x-github-api-version": "2022-11-28",
+          ...(body ? { "content-type": "application/json" } : {})
+        },
+        ...(body ? { body: JSON.stringify(body) } : {})
+      });
+      status = response.status;
+      text = await response.text();
+      if (response.ok) return text.length ? JSON.parse(text) : {};
+    } catch (error) {
+      text = `no answer: ${String(error instanceof Error ? error.message : error)}`;
+    }
+    const delay = GITHUB_RETRY_DELAYS_MS[attempt];
+    if (!mayRetry || delay === undefined || !isTransientGithubFailure(status, text)) {
+      throw new GitDataError(status, `${method} ${path}: ${text.slice(0, 300)}`);
+    }
+    await sleep(delay);
+  }
 }
 
 /** Create blobs for each file and a tree overlaying them on a base tree. */
@@ -75,10 +115,16 @@ export async function buildTree(
 ): Promise<string> {
   const tree: Array<Record<string, unknown>> = [];
   for (const file of files) {
-    const blob = (await githubApi(api, "POST", `/repos/${ownerRepo}/git/blobs`, {
-      content: decodeUtf8(file.contentBase64),
-      encoding: "utf-8"
-    })) as { sha: string };
+    // The bytes go to GitHub as they came: base64 in, base64 on. Decoding
+    // them to text here rewrote every file that was not valid UTF-8 (a
+    // gzip, an image) into replacement characters.
+    const blob = (await githubApi(
+      api,
+      "POST",
+      `/repos/${ownerRepo}/git/blobs`,
+      { content: file.contentBase64, encoding: "base64" },
+      { idempotent: true }
+    )) as { sha: string };
     tree.push({ path: file.path, mode: "100644", type: "blob", sha: blob.sha });
   }
   // A submodule bump is a commit-typed entry (gitlink): no blob exists;
@@ -90,16 +136,21 @@ export async function buildTree(
   for (const path of deletions) {
     tree.push({ path, mode: "100644", type: "blob", sha: null });
   }
-  const created = (await githubApi(api, "POST", `/repos/${ownerRepo}/git/trees`, {
-    base_tree: baseTreeSha,
-    tree
-  })) as { sha: string };
+  const created = (await githubApi(
+    api,
+    "POST",
+    `/repos/${ownerRepo}/git/trees`,
+    { base_tree: baseTreeSha, tree },
+    { idempotent: true }
+  )) as { sha: string };
   return created.sha;
 }
 
 export interface CommitResult {
   commitSha: string;
   branch: string;
+  /** True when the tree already matched the branch head: nothing was committed. */
+  noop?: true;
 }
 
 /**
@@ -123,14 +174,23 @@ export async function commitToBranch(
     tree: { sha: string };
   };
   const treeSha = await buildTree(api, ownerRepo, headCommit.tree.sha, opts.files, opts.deletions ?? []);
-  const commit = (await githubApi(api, "POST", `/repos/${ownerRepo}/git/commits`, {
-    message: opts.message,
-    tree: treeSha,
-    parents: [headSha]
-  })) as { sha: string };
-  await githubApi(api, "PATCH", `/repos/${ownerRepo}/git/refs/heads/${branch}`, {
-    sha: commit.sha,
-    force: false
-  });
+  // The same tree as the head: these changes are already on the branch
+  // (a caller repeating a commit whose answer it never received). An
+  // empty commit would only add noise, so the head is the answer.
+  if (treeSha === headCommit.tree.sha) return { commitSha: headSha, branch, noop: true };
+  const commit = (await githubApi(
+    api,
+    "POST",
+    `/repos/${ownerRepo}/git/commits`,
+    { message: opts.message, tree: treeSha, parents: [headSha] },
+    { idempotent: true }
+  )) as { sha: string };
+  await githubApi(
+    api,
+    "PATCH",
+    `/repos/${ownerRepo}/git/refs/heads/${branch}`,
+    { sha: commit.sha, force: false },
+    { idempotent: true }
+  );
   return { commitSha: commit.sha, branch };
 }

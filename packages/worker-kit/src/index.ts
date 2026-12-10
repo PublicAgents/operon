@@ -40,10 +40,12 @@ export {
   githubApi,
   buildTree,
   commitToBranch,
-  decodeUtf8,
+  isBase64,
+  isTransientGithubFailure,
   GitDataError,
   type GitFile,
   type GithubApi,
+  type GithubCallOptions,
   type CommitResult
 } from "./git-data.js";
 export { formatUnits, erc20Balance } from "./wallet.js";
