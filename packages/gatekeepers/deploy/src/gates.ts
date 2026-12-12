@@ -16,7 +16,13 @@ import { findAgent, type Roster } from "@operon/core";
 
 export const MAX_FILES = 200;
 export const MAX_FILE_BYTES = 2 * 1024 * 1024;
-export const MAX_TOTAL_BYTES = 32 * 1024 * 1024;
+// 20 MiB decoded. publishFiles hands the whole base64 file array to the
+// SitePublisher Durable Object in ONE RPC message, and a Workers RPC
+// message is capped at 32 MiB: 20 MiB of files is about 26.7 MiB encoded,
+// leaving room for paths, content types and framing. Raising this past
+// 24 MiB needs the files to reach SitePublisher some other way.
+// Must equal MAX_TOTAL_BYTES in packages/container/src/porch.ts.
+export const MAX_TOTAL_BYTES = 20 * 1024 * 1024;
 
 export interface PublishFile {
   path: string;

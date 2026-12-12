@@ -37,7 +37,12 @@ export const PORCH_PORT = 41414;
 
 const MAX_FILES = 200;
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
-const MAX_TOTAL_BYTES = 32 * 1024 * 1024;
+// 20 MiB decoded. The deploy Gatekeeper forwards the whole base64 file
+// array to its SitePublisher Durable Object in ONE RPC message, and a
+// Workers RPC message is capped at 32 MiB: 20 MiB of files is about
+// 26.7 MiB encoded, leaving room for paths, content types and framing.
+// Must equal MAX_TOTAL_BYTES in packages/gatekeepers/deploy/src/gates.ts.
+const MAX_TOTAL_BYTES = 20 * 1024 * 1024;
 
 const CONTENT_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
