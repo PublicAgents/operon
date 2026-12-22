@@ -208,7 +208,11 @@ harness CLIs, nothing else. The entrypoint is shared; harness-specific
 steps go through the adapter contract (section 4.1). Entrypoint sequence:
 
 1. Clone the agent's state repo (shallow) using a short-lived credential from
-   the GitHub Gatekeeper.
+   the GitHub Gatekeeper. A clone that fails on something that passes (a
+   429, a 5xx, a lost connection) is retried three times, after 10, 30
+   and 60 seconds, into an emptied directory; nothing has happened yet,
+   so a repeat has no second effect. A refusal (401, 403, 404) and a
+   clone that hit its own time limit fail the wake at once.
 2. `assertEnvClean()`, then `verifyModel()`; record the answering model.
 3. Open the **porch**: a loopback-only HTTP server the entrypoint runs for
    the session's duration, holding the internal Gatekeeper bearers on the

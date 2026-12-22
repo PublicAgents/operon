@@ -1,9 +1,10 @@
 import { budgetLine, readMcpBudgets, type McpBudgetView } from "./mcp-budget.js";
 import { ackMcpResults, pullMcpResults, writeResultFiles } from "./mcp-results.js";
 import { existsSync } from "node:fs";
-import { mkdir, writeFile, copyFile, readFile, chmod } from "node:fs/promises";
+import { mkdir, writeFile, copyFile, readFile, chmod, rm } from "node:fs/promises";
 import { chromeMajorFrom, LOCAL_BROWSER_EXECUTABLE, LOCAL_BROWSER_OUTPUT_DIR, mcpStagingLines, mergedMcpConfig } from "./mcp-config.js";
 import { dirname, join } from "node:path";
+import { cloneWithRetry } from "./clone.js";
 import { readWakeConfig, type WakeConfig } from "./config.js";
 import { assertEnvClean, getAdapter, type HarnessAdapter, type StagedHarness } from "./adapters/index.js";
 import { CommandError, headAndTail, runCapture, runStreaming } from "./exec.js";
@@ -637,11 +638,16 @@ async function cloneState(config: WakeConfig): Promise<string> {
   // argv, never .git/config, and root's env is unreadable by the mind).
   // Safe precisely because the directory is empty at clone time: there is
   // no mind-controlled config, hook, or filter to abuse. Nothing is pushed
-  // with this token; persistence goes through the Gatekeeper.
-  await runCapture(
-    "git",
-    [...hardenedGitFlags(), "clone", githubRepoUrl(config.stateRepo), STATE_DIR],
-    { env: gitCredentialEnv(sessionBaseEnv(), config.githubToken), timeoutMs: 5 * 60 * 1000 }
+  // with this token; persistence goes through the Gatekeeper. A retry
+  // empties the directory first, so that property holds on every attempt.
+  await cloneWithRetry(
+    () =>
+      runCapture(
+        "git",
+        [...hardenedGitFlags(), "clone", githubRepoUrl(config.stateRepo), STATE_DIR],
+        { env: gitCredentialEnv(sessionBaseEnv(), config.githubToken), timeoutMs: 5 * 60 * 1000 }
+      ),
+    { log, reset: () => rm(STATE_DIR, { recursive: true, force: true }) }
   );
   // Identity for any commits the mind chooses to make locally; harmless to
   // set as root on the fresh clone before it is handed over.
