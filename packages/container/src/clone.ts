@@ -21,6 +21,11 @@ const TRANSIENT_CLONE_ERRORS = [
   /failed to connect to/i,
   /connection (?:reset|refused|timed out)/i,
   /recv failure|send failure/i,
+  // Debian's git speaks TLS through GnuTLS, which words a dropped
+  // connection its own way. A failed certificate check reads "server
+  // certificate verification failed" and stays out.
+  /GnuTLS (?:recv|send) error/i,
+  /gnutls_handshake\(\) failed: (?:The TLS connection was non-properly terminated|Error in the pull function)/i,
   /operation timed out/i,
   /empty reply from server/i,
   /early EOF/i,

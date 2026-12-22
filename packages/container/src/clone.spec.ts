@@ -16,7 +16,9 @@ describe("isTransientCloneFailure", () => {
       gitError("error: RPC failed; HTTP 429 curl 22"),
       gitError("fatal: unable to access 'x': Could not resolve host: github.com"),
       gitError("fatal: unable to access 'x': Recv failure: Connection reset by peer"),
-      gitError("error: RPC failed\nfatal: early EOF")
+      gitError("error: RPC failed\nfatal: early EOF"),
+      gitError("fatal: unable to access 'x': GnuTLS recv error (-110): The TLS connection was non-properly terminated."),
+      gitError("fatal: unable to access 'x': gnutls_handshake() failed: The TLS connection was non-properly terminated.")
     ]) {
       expect(isTransientCloneFailure(error), error.message).toBe(true);
     }
@@ -28,6 +30,8 @@ describe("isTransientCloneFailure", () => {
       httpError(403),
       httpError(404),
       gitError("remote: Repository not found."),
+      gitError("fatal: unable to access 'x': server certificate verification failed. CAfile: none CRLfile: none"),
+      gitError("fatal: unable to access 'x': gnutls_handshake() failed: Handshake failed"),
       gitError("fatal: write error: No space left on device"),
       gitError("fatal: early EOF", null),
       new Error("The requested URL returned error: 429")
